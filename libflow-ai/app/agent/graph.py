@@ -12,9 +12,11 @@ from app.agent.schemas import (
     BookRoomInput,
     BorrowBookInput,
     CheckRoomInput,
+    ListMyLoansInput,
     MemberStatusInput,
     PolicySearchInput,
     RenewLoanInput,
+    RoomDetailInput,
     SearchBooksInput,
 )
 from app.agent.state import AgentState
@@ -68,6 +70,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "list_my_loans",
+            "description": "Lihat daftar buku yang sedang dipinjam (aktif) oleh anggota berdasarkan NIM.",
+            "parameters": ListMyLoansInput.model_json_schema(),
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "check_room_availability",
             "description": "Cek ketersediaan ruang rapat pada tanggal dan jam tertentu, sekaligus menyarankan ruang atau jam alternatif bila bentrok.",
             "parameters": CheckRoomInput.model_json_schema(),
@@ -79,6 +89,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "name": "book_meeting_room",
             "description": "Proses booking ruang rapat dan terbitkan PDF surat bukti booking. Jika durasi > 2 jam atau anggota punya denda, otomatis dialihkan ke persetujuan Pustakawan (HITL).",
             "parameters": BookRoomInput.model_json_schema(),
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_room_detail",
+            "description": "Tampilkan detail lengkap satu ruang rapat (nama, lantai, kapasitas, dan fasilitas) berdasarkan room_id.",
+            "parameters": RoomDetailInput.model_json_schema(),
         },
     },
 ]
@@ -106,10 +124,12 @@ def _run_with_retry(
                     status="warn",
                 )
                 if on_event:
-                    on_event({
-                        "type": "step",
-                        "step": tracer.steps[-1],
-                    })
+                    on_event(
+                        {
+                            "type": "step",
+                            "step": tracer.steps[-1],
+                        }
+                    )
                 time.sleep(0.35)
     raise last_err  # type: ignore[misc]
 
@@ -153,18 +173,28 @@ def _dispatch_tool(
             alternatives = []
             for b in books:
                 if b["available_copies"] == 0:
-                    alternatives.extend(library_service.suggest_alternative_books(b["book_id"]))
+                    alternatives.extend(
+                        library_service.suggest_alternative_books(b["book_id"])
+                    )
             result = {"books": books, "suggested_alternatives": alternatives[:3]}
 
         elif name == "borrow_book":
             args = BorrowBookInput.model_validate(parsed_json)
             member = library_service.get_member(args.nim)
             if not member:
-                raise library_service.BusinessRuleError(f"Anggota NIM {args.nim} tidak ditemukan.")
-            books = _run_with_retry(lambda: library_service.search_books(args.book_id), tracer, name)
-            book = next((b for b in books if b["book_id"] == args.book_id.upper()), None)
+                raise library_service.BusinessRuleError(
+                    f"Anggota NIM {args.nim} tidak ditemukan."
+                )
+            books = _run_with_retry(
+                lambda: library_service.search_books(args.book_id), tracer, name
+            )
+            book = next(
+                (b for b in books if b["book_id"] == args.book_id.upper()), None
+            )
             if not book:
-                raise library_service.BusinessRuleError(f"Buku {args.book_id} tidak ditemukan.")
+                raise library_service.BusinessRuleError(
+                    f"Buku {args.book_id} tidak ditemukan."
+                )
             if book["available_copies"] <= 0:
                 alts = library_service.suggest_alternative_books(book["book_id"])
                 result = {
@@ -190,7 +220,9 @@ def _dispatch_tool(
                     }
                 else:
                     res = _run_with_retry(
-                        lambda: library_service.borrow_book(member["nim"], book["book_id"]),
+                        lambda: library_service.borrow_book(
+                            member["nim"], book["book_id"]
+                        ),
                         tracer,
                         name,
                     )
@@ -199,7 +231,19 @@ def _dispatch_tool(
 
         elif name == "renew_book_loan":
             args = RenewLoanInput.model_validate(parsed_json)
-            result = _run_with_retry(lambda: library_service.renew_loan(args.loan_id), tracer, name)
+            result = _run_with_retry(
+                lambda: library_service.renew_loan(args.loan_id), tracer, name
+            )
+
+        elif name == "list_my_loans":
+            args = ListMyLoansInput.model_validate(parsed_json)
+            loans = _run_with_retry(
+                lambda: library_service.list_loans(nim=args.nim),
+                tracer,
+                name,
+                on_event,
+            )
+            result = {"loans": [l for l in loans if l["status"] == "ACTIVE"]}
 
         elif name == "check_room_availability":
             args = CheckRoomInput.model_validate(parsed_json)
@@ -219,7 +263,9 @@ def _dispatch_tool(
             args = BookRoomInput.model_validate(parsed_json)
             member = library_service.get_member(args.nim)
             if not member:
-                raise library_service.BusinessRuleError(f"Anggota NIM {args.nim} tidak ditemukan.")
+                raise library_service.BusinessRuleError(
+                    f"Anggota NIM {args.nim} tidak ditemukan."
+                )
 
             avail = _run_with_retry(
                 lambda: library_service.check_room_availability(
@@ -234,7 +280,9 @@ def _dispatch_tool(
             )
             req_room = avail.get("requested_room")
             if not req_room:
-                raise library_service.BusinessRuleError(f"Ruang {args.room_id} tidak ditemukan.")
+                raise library_service.BusinessRuleError(
+                    f"Ruang {args.room_id} tidak ditemukan."
+                )
             if not req_room["fits_capacity"]:
                 result = {
                     "status": "CAPACITY_EXCEEDED",
@@ -249,7 +297,12 @@ def _dispatch_tool(
                     "alternative_slots": avail["alternative_slots"],
                 }
             else:
-                need_hitl, reason = evaluate_booking_guardrail(member, args.start_hour, args.end_hour)
+                need_hitl, reason = evaluate_booking_guardrail(
+                    member,
+                    args.start_hour,
+                    args.end_hour,
+                    booking_date=args.booking_date,
+                )
                 if need_hitl:
                     approval_created = library_service.create_pending_approval(
                         thread_id=state["thread_id"],
@@ -291,17 +344,40 @@ def _dispatch_tool(
                     )
                     pdf_url = res.get("pdf_url")
                     result = res
+
+        elif name == "get_room_detail":
+            args = RoomDetailInput.model_validate(parsed_json)
+            rooms = _run_with_retry(
+                lambda: library_service.list_rooms(),
+                tracer,
+                name,
+                on_event,
+            )
+            target = next(
+                (r for r in rooms if r["room_id"] == args.room_id.strip().upper()), None
+            )
+            result = target or {"error": f"Ruang {args.room_id} tidak ditemukan."}
+
         else:
             result = {"error": f"Tool '{name}' tidak dikenal."}
 
         status = "ok"
-        if isinstance(result, dict) and result.get("status") in {"WAITING_APPROVAL", "CONFLICT", "OUT_OF_STOCK", "CAPACITY_EXCEEDED"}:
+        if isinstance(result, dict) and result.get("status") in {
+            "WAITING_APPROVAL",
+            "CONFLICT",
+            "OUT_OF_STOCK",
+            "CAPACITY_EXCEEDED",
+        }:
             status = "warn"
     except ValidationError as exc:
         result = {"error": "Validasi skema Pydantic gagal", "detail": exc.errors()}
         status = "error"
     except library_service.ServiceUnavailableError as exc:
-        result = {"error": "SERVICE_UNAVAILABLE", "message": str(exc), "suggestion": "Informasikan gangguan sistem sementara ke pemustaka dan sarankan eskalasi ke meja Pustakawan."}
+        result = {
+            "error": "SERVICE_UNAVAILABLE",
+            "message": str(exc),
+            "suggestion": "Informasikan gangguan sistem sementara ke pemustaka dan sarankan eskalasi ke meja Pustakawan.",
+        }
         status = "error"
     except library_service.BusinessRuleError as exc:
         result = {"error": "BUSINESS_RULE", "message": str(exc)}
@@ -335,7 +411,11 @@ def run_library_agent(
     """Menjalankan siklus otonom LangGraph: Retrieve Policy -> Plan/LLM -> Tool Call -> Observe -> Respond."""
     settings = get_settings()
     tracer = ExecutionTracer(thread_id)
-    tracer.add_step("TUJUAN", "Memahami tujuan permintaan pemustaka", {"nim": nim, "message": user_message})
+    tracer.add_step(
+        "TUJUAN",
+        "Memahami tujuan permintaan pemustaka",
+        {"nim": nim, "message": user_message},
+    )
     if on_event:
         on_event({"type": "step", "step": tracer.steps[-1]})
 
@@ -353,7 +433,10 @@ def run_library_agent(
         tracer.add_step(
             "RENCANA",
             f"Memuat memori percakapan ({len(history)} pesan) & aturan (BM25)",
-            {"policy_sources": [d["source"] for d in docs], "history_count": len(history)},
+            {
+                "policy_sources": [d["source"] for d in docs],
+                "history_count": len(history),
+            },
             duration_ms=(time.perf_counter() - t0) * 1000,
         )
         if on_event:
@@ -370,7 +453,7 @@ def run_library_agent(
             "4. Jika buku yang diminta stoknya 0, tawarkan `suggested_alternatives` yang tersedia.\n"
             "5. Jika sebuah tool mengembalikan `WAITING_APPROVAL`, jelaskan dengan sopan bahwa permintaan sudah masuk antrian persetujuan Pustakawan beserta `approval_id` dan alasannya.\n"
             "6. Jika terjadi error `SERVICE_UNAVAILABLE`, jangan crash—jelaskan gangguan sistem sementara dengan jujur dan arahkan ke petugas meja informasi.\n"
-            "7. Jawab singkat, jelas, terstruktur dalam Bahasa Indonesia (gunakan tabel/list Markdown bila perlu). Sertakan kode transaksi/booking dan tautan PDF jika berhasil diterbitkan.\n\n"
+            "7. Jawab singkat, jelas, terstruktur dalam Bahasa Indonesia (gunakan tabel/list Markdown bila perlu). Sertakan kode transaksi/booking dan tautan PDF jika berhasil diterbitkan. Akhiri setiap jawaban dengan satu kalimat motivasi belajar yang singkat.\n\n"
             f"Ringkasan Kebijakan Terkait:\n{ctx}"
         )
         prior_msgs = [
@@ -397,7 +480,12 @@ def run_library_agent(
         t0 = time.perf_counter()
         iters = state.get("iterations", 0) + 1
         if on_event:
-            on_event({"type": "status", "label": f"Iterasi {iters}: DeepSeek menentukan langkah berikutnya..."})
+            on_event(
+                {
+                    "type": "status",
+                    "label": f"Iterasi {iters}: DeepSeek menentukan langkah berikutnya...",
+                }
+            )
         response = client.chat.completions.create(
             model=model,
             messages=state["messages"],
@@ -407,16 +495,24 @@ def run_library_agent(
         )
         elapsed = (time.perf_counter() - t0) * 1000
         if response.usage:
-            tracer.add_usage(response.usage.prompt_tokens, response.usage.completion_tokens)
+            tracer.add_usage(
+                response.usage.prompt_tokens, response.usage.completion_tokens
+            )
 
         msg = response.choices[0].message
-        assistant_dict: dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
+        assistant_dict: dict[str, Any] = {
+            "role": "assistant",
+            "content": msg.content or "",
+        }
         if msg.tool_calls:
             assistant_dict["tool_calls"] = [
                 {
                     "id": tc.id,
                     "type": "function",
-                    "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                    "function": {
+                        "name": tc.function.name,
+                        "arguments": tc.function.arguments,
+                    },
                 }
                 for tc in msg.tool_calls
             ]
@@ -456,8 +552,12 @@ def run_library_agent(
         for tc in tool_calls:
             fn = tc["function"]
             if on_event:
-                on_event({"type": "status", "label": f"Menjalankan tool {fn['name']}..."})
-            result, approval, pdf_url = _dispatch_tool(fn["name"], fn["arguments"], state, tracer, on_event)
+                on_event(
+                    {"type": "status", "label": f"Menjalankan tool {fn['name']}..."}
+                )
+            result, approval, pdf_url = _dispatch_tool(
+                fn["name"], fn["arguments"], state, tracer, on_event
+            )
             if approval:
                 pending = approval
                 status = "waiting_approval"
@@ -481,7 +581,9 @@ def run_library_agent(
 
     def route_after_llm(state: AgentState) -> str:
         last_msg = state["messages"][-1]
-        if last_msg.get("tool_calls") and state.get("iterations", 0) < state.get("max_steps", 8):
+        if last_msg.get("tool_calls") and state.get("iterations", 0) < state.get(
+            "max_steps", 8
+        ):
             return "execute_tools"
         return END
 
@@ -492,16 +594,22 @@ def run_library_agent(
 
     graph.set_entry_point("retrieve_policy")
     graph.add_edge("retrieve_policy", "llm_reason")
-    graph.add_conditional_edges("llm_reason", route_after_llm, {"execute_tools": "execute_tools", END: END})
+    graph.add_conditional_edges(
+        "llm_reason", route_after_llm, {"execute_tools": "execute_tools", END: END}
+    )
     graph.add_edge("execute_tools", "llm_reason")
 
     compiled = graph.compile()
     try:
-        final_state = compiled.invoke({"thread_id": thread_id, "nim": nim, "user_message": user_message})
+        final_state = compiled.invoke(
+            {"thread_id": thread_id, "nim": nim, "user_message": user_message}
+        )
         answer_text = final_state.get("final_answer", "")
         library_service.save_thread_message(thread_id, nim, "user", user_message)
         if answer_text:
-            library_service.save_thread_message(thread_id, nim, "assistant", answer_text)
+            library_service.save_thread_message(
+                thread_id, nim, "assistant", answer_text
+            )
         return {
             "thread_id": thread_id,
             "status": final_state.get("status", "completed"),

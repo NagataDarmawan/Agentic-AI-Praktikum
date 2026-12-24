@@ -1,3 +1,4 @@
+from datetime import date
 from app.config import get_settings
 
 
@@ -17,7 +18,12 @@ def evaluate_borrow_guardrail(member: dict, book: dict) -> tuple[bool, str]:
     return (False, "")
 
 
-def evaluate_booking_guardrail(member: dict, start_hour: int, end_hour: int) -> tuple[bool, str]:
+def evaluate_booking_guardrail(
+    member: dict,
+    start_hour: int,
+    end_hour: int,
+    booking_date: str | None = None,
+) -> tuple[bool, str]:
     """Mengembalikan (perlu_approval, alasan)."""
     settings = get_settings()
     duration = end_hour - start_hour
@@ -26,6 +32,15 @@ def evaluate_booking_guardrail(member: dict, start_hour: int, end_hour: int) -> 
         reasons.append(
             f"Durasi booking ({duration} jam) melebihi batas otomatis {int(settings.max_room_duration_hours)} jam."
         )
+    if booking_date:
+        try:
+            delta_days = (date.fromisoformat(booking_date) - date.today()).days
+            if delta_days > settings.max_booking_advance_days:
+                reasons.append(
+                    f"Booking diajukan {delta_days} hari ke depan (batas otomatis maksimal {settings.max_booking_advance_days} hari)."
+                )
+        except ValueError:
+            pass
     if member["fine_amount"] > settings.max_fine_auto_allow:
         reasons.append(
             f"Anggota memiliki tunggakan denda Rp{member['fine_amount']:,}."

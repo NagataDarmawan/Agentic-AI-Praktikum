@@ -1,8 +1,10 @@
 from datetime import date, datetime, timedelta
 import hashlib
 import json
-import uuid
 from pathlib import Path
+import uuid
+
+from app.config import get_settings
 from app.db.database import get_connection
 from app.services.pdf_service import generate_booking_pdf, generate_loan_pdf
 
@@ -33,12 +35,24 @@ def _check_fault(conn, service_name: str) -> None:
         raise ServiceUnavailableError(row["error_message"])
 
 
-def log_audit(actor: str, event: str, detail: dict, thread_id: str | None = None, db_path: Path | None = None) -> None:
+def log_audit(
+    actor: str,
+    event: str,
+    detail: dict,
+    thread_id: str | None = None,
+    db_path: Path | None = None,
+) -> None:
     conn = get_connection(db_path)
     try:
         conn.execute(
             "INSERT INTO audit_logs (thread_id, actor, event, detail_json, created_at) VALUES (?, ?, ?, ?, ?)",
-            (thread_id, actor, event, json.dumps(detail, ensure_ascii=False), _now_iso()),
+            (
+                thread_id,
+                actor,
+                event,
+                json.dumps(detail, ensure_ascii=False),
+                _now_iso(),
+            ),
         )
         conn.commit()
     finally:
@@ -48,7 +62,9 @@ def log_audit(actor: str, event: str, detail: dict, thread_id: str | None = None
 def get_member(nim: str, db_path: Path | None = None) -> dict | None:
     conn = get_connection(db_path)
     try:
-        row = conn.execute("SELECT * FROM members WHERE nim = ?", (nim.strip(),)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM members WHERE nim = ?", (nim.strip(),)
+        ).fetchone()
         if not row:
             return None
         active_loans = conn.execute(
@@ -79,7 +95,9 @@ def list_members(db_path: Path | None = None) -> list[dict]:
         conn.close()
 
 
-def search_books(query: str = "", category: str = "", db_path: Path | None = None) -> list[dict]:
+def search_books(
+    query: str = "", category: str = "", db_path: Path | None = None
+) -> list[dict]:
     conn = get_connection(db_path)
     try:
         _check_fault(conn, "catalog_api")
@@ -87,7 +105,10 @@ def search_books(query: str = "", category: str = "", db_path: Path | None = Non
         params: list[str] = []
         if query.strip():
             like = f"%{query.strip()}%"
-            sql += " AND (LOWER(title) LIKE LOWER(?) OR LOWER(author) LIKE LOWER(?) OR LOWER(book_id) LIKE LOWER(?) OR LOWER(category) LIKE LOWER(?))"
+            sql += (
+                " AND (LOWER(title) LIKE LOWER(?) OR LOWER(author) LIKE LOWER(?)"
+                " OR LOWER(book_id) LIKE LOWER(?) OR LOWER(category) LIKE LOWER(?))"
+            )
             params.extend([like, like, like, like])
         if category.strip():
             sql += " AND LOWER(category) LIKE LOWER(?)"
@@ -99,11 +120,15 @@ def search_books(query: str = "", category: str = "", db_path: Path | None = Non
         conn.close()
 
 
-def suggest_alternative_books(book_id: str, db_path: Path | None = None) -> list[dict]:
+def suggest_alternative_books(
+    book_id: str, db_path: Path | None = None
+) -> list[dict]:
     conn = get_connection(db_path)
     try:
         _check_fault(conn, "catalog_api")
-        target = conn.execute("SELECT category FROM books WHERE book_id = ?", (book_id,)).fetchone()
+        target = conn.execute(
+            "SELECT category FROM books WHERE book_id = ?", (book_id,)
+        ).fetchone()
         if not target:
             return []
         rows = conn.execute(
@@ -125,18 +150,26 @@ def borrow_book(
     conn = get_connection(db_path)
     try:
         _check_fault(conn, "catalog_api")
-        member = conn.execute("SELECT * FROM members WHERE nim = ?", (nim.strip(),)).fetchone()
+        member = conn.execute(
+            "SELECT * FROM members WHERE nim = ?", (nim.strip(),)
+        ).fetchone()
         if not member:
             raise BusinessRuleError(f"Anggota dengan NIM {nim} tidak ditemukan.")
         if not member["active"]:
             raise BusinessRuleError(f"Anggota {nim} sedang tidak aktif.")
 
-        book = conn.execute("SELECT * FROM books WHERE book_id = ?", (book_id.strip().upper(),)).fetchone()
+        book = conn.execute(
+            "SELECT * FROM books WHERE book_id = ?", (book_id.strip().upper(),)
+        ).fetchone()
         if not book:
             raise BusinessRuleError(f"Buku dengan kode {book_id} tidak ditemukan.")
 
-        idem = idempotency_key or make_idempotency_key("loan", nim, book["book_id"], date.today().isoformat())
-        existing = conn.execute("SELECT * FROM loans WHERE idempotency_key = ?", (idem,)).fetchone()
+        idem = idempotency_key or make_idempotency_key(
+            "loan", nim, book["book_id"], date.today().isoformat()
+        )
+        existing = conn.execute(
+            "SELECT * FROM loans WHERE idempotency_key = ?", (idem,)
+        ).fetchone()
         if existing:
             res = dict(existing)
             res["idempotent_replay"] = True
@@ -155,7 +188,9 @@ def borrow_book(
             raise BusinessRuleError("Kuota pinjam penuh (maksimal 3 buku aktif).")
 
         if book["available_copies"] <= 0:
-            raise BusinessRuleError(f"Stok buku '{book['title']}' ({book['book_id']}) sedang habis.")
+            raise BusinessRuleError(
+                f"Stok buku '{book['title']}' ({book['book_id']}) sedang habis."
+            )
 
         loan_id = f"LN-{uuid.uuid4().hex[:6].upper()}"
         today = date.today()
@@ -170,7 +205,14 @@ def borrow_book(
             INSERT INTO loans (loan_id, idempotency_key, nim, book_id, loan_date, due_date, renewed, status)
             VALUES (?, ?, ?, ?, ?, ?, 0, 'ACTIVE')
             """,
-            (loan_id, idem, member["nim"], book["book_id"], today.isoformat(), due.isoformat()),
+            (
+                loan_id,
+                idem,
+                member["nim"],
+                book["book_id"],
+                today.isoformat(),
+                due.isoformat(),
+            ),
         )
         loan_dict = {
             "loan_id": loan_id,
@@ -182,7 +224,10 @@ def borrow_book(
             "status": "ACTIVE",
         }
         pdf_file = generate_loan_pdf(loan_dict, dict(member), dict(book))
-        conn.execute("UPDATE loans SET pdf_filename = ? WHERE loan_id = ?", (pdf_file, loan_id))
+        conn.execute(
+            "UPDATE loans SET pdf_filename = ? WHERE loan_id = ?",
+            (pdf_file, loan_id),
+        )
         conn.commit()
 
         loan_dict["pdf_filename"] = pdf_file
@@ -197,13 +242,17 @@ def renew_loan(loan_id: str, db_path: Path | None = None) -> dict:
     conn = get_connection(db_path)
     try:
         _check_fault(conn, "catalog_api")
-        loan = conn.execute("SELECT * FROM loans WHERE loan_id = ?", (loan_id.strip().upper(),)).fetchone()
+        loan = conn.execute(
+            "SELECT * FROM loans WHERE loan_id = ?", (loan_id.strip().upper(),)
+        ).fetchone()
         if not loan:
             raise BusinessRuleError(f"Transaksi pinjam {loan_id} tidak ditemukan.")
         if loan["status"] != "ACTIVE":
             raise BusinessRuleError("Hanya peminjaman aktif yang bisa diperpanjang.")
         if loan["renewed"]:
-            raise BusinessRuleError("Peminjaman ini sudah pernah diperpanjang 1x (batas maksimal).")
+            raise BusinessRuleError(
+                "Peminjaman ini sudah pernah diperpanjang 1x (batas maksimal)."
+            )
 
         old_due = date.fromisoformat(loan["due_date"])
         new_due = max(old_due, date.today()) + timedelta(days=7)
@@ -245,12 +294,17 @@ def list_loans(nim: str | None = None, db_path: Path | None = None) -> list[dict
 def list_rooms(db_path: Path | None = None) -> list[dict]:
     conn = get_connection(db_path)
     try:
-        return [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY room_id").fetchall()]
+        return [
+            dict(r)
+            for r in conn.execute("SELECT * FROM rooms ORDER BY room_id").fetchall()
+        ]
     finally:
         conn.close()
 
 
-def list_bookings(booking_date: str | None = None, db_path: Path | None = None) -> list[dict]:
+def list_bookings(
+    booking_date: str | None = None, db_path: Path | None = None
+) -> list[dict]:
     conn = get_connection(db_path)
     try:
         sql = """
@@ -281,7 +335,12 @@ def check_room_availability(
     conn = get_connection(db_path)
     try:
         _check_fault(conn, "booking_api")
-        rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY capacity ASC").fetchall()]
+        rooms = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM rooms ORDER BY capacity ASC"
+            ).fetchall()
+        ]
         existing = [
             dict(r)
             for r in conn.execute(
@@ -309,7 +368,14 @@ def check_room_availability(
                     "conflict": conflict,
                 }
             elif fits and not conflict:
-                alternatives.append({**r, "suggested_date": booking_date, "start_hour": start_hour, "end_hour": end_hour})
+                alternatives.append(
+                    {
+                        **r,
+                        "suggested_date": booking_date,
+                        "start_hour": start_hour,
+                        "end_hour": end_hour,
+                    }
+                )
 
         # Also suggest next free 2-hour slot for the requested room
         duration = max(1, end_hour - start_hour)
@@ -320,7 +386,14 @@ def check_room_availability(
                 if cand_start == start_hour:
                     continue
                 if not has_conflict(room_id.upper(), cand_start, cand_end):
-                    alt_slots.append({"room_id": room_id.upper(), "booking_date": booking_date, "start_hour": cand_start, "end_hour": cand_end})
+                    alt_slots.append(
+                        {
+                            "room_id": room_id.upper(),
+                            "booking_date": booking_date,
+                            "start_hour": cand_start,
+                            "end_hour": cand_end,
+                        }
+                    )
                 if len(alt_slots) >= 2:
                     break
 
@@ -352,12 +425,16 @@ def book_room(
     conn = get_connection(db_path)
     try:
         _check_fault(conn, "booking_api")
-        member = conn.execute("SELECT * FROM members WHERE nim = ?", (nim.strip(),)).fetchone()
+        member = conn.execute(
+            "SELECT * FROM members WHERE nim = ?", (nim.strip(),)
+        ).fetchone()
         if not member:
             raise BusinessRuleError(f"Anggota dengan NIM {nim} tidak ditemukan.")
 
         rid = room_id.strip().upper()
-        room = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+        room = conn.execute(
+            "SELECT * FROM rooms WHERE room_id = ?", (rid,)
+        ).fetchone()
         if not room:
             raise BusinessRuleError(f"Ruang rapat {room_id} tidak ditemukan.")
 
@@ -370,17 +447,22 @@ def book_room(
                 f"Jumlah peserta ({attendees}) melebihi kapasitas {room['name']} ({room['capacity']} orang)."
             )
 
-        idem = idempotency_key or make_idempotency_key("booking", nim, rid, booking_date, start_hour, end_hour)
-        existing = conn.execute("SELECT * FROM bookings WHERE idempotency_key = ?", (idem,)).fetchone()
+        idem = idempotency_key or make_idempotency_key(
+            "booking", nim, rid, booking_date, start_hour, end_hour
+        )
+        existing = conn.execute(
+            "SELECT * FROM bookings WHERE idempotency_key = ?", (idem,)
+        ).fetchone()
         if existing:
             res = dict(existing)
             res["idempotent_replay"] = True
             return res
 
         duration = end_hour - start_hour
-        if not bypass_approval and (duration > 2 or member["fine_amount"] > 0):
+        max_hours = get_settings().max_room_duration_hours
+        if not bypass_approval and (duration > max_hours or member["fine_amount"] > 0):
             raise BusinessRuleError(
-                "Booking memerlukan persetujuan Pustakawan (durasi > 2 jam atau anggota memiliki denda)."
+                f"Booking memerlukan persetujuan Pustakawan (durasi > {max_hours} jam atau ada tunggakan denda)."
             )
 
         conflict = conn.execute(
@@ -402,7 +484,17 @@ def book_room(
             INSERT INTO bookings (booking_id, idempotency_key, nim, room_id, booking_date, start_hour, end_hour, attendees, purpose, status)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED')
             """,
-            (booking_id, idem, member["nim"], rid, booking_date, start_hour, end_hour, attendees, purpose.strip()),
+            (
+                booking_id,
+                idem,
+                member["nim"],
+                rid,
+                booking_date,
+                start_hour,
+                end_hour,
+                attendees,
+                purpose.strip(),
+            ),
         )
         booking_dict = {
             "booking_id": booking_id,
@@ -417,7 +509,10 @@ def book_room(
             "status": "CONFIRMED",
         }
         pdf_file = generate_booking_pdf(booking_dict, dict(member), dict(room))
-        conn.execute("UPDATE bookings SET pdf_filename = ? WHERE booking_id = ?", (pdf_file, booking_id))
+        conn.execute(
+            "UPDATE bookings SET pdf_filename = ? WHERE booking_id = ?",
+            (pdf_file, booking_id),
+        )
         conn.commit()
 
         booking_dict["pdf_filename"] = pdf_file
@@ -445,7 +540,16 @@ def create_pending_approval(
             INSERT INTO pending_approvals (approval_id, thread_id, action_type, nim, summary, reason, payload_json, status, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
             """,
-            (approval_id, thread_id, action_type, nim, summary, reason, json.dumps(payload, ensure_ascii=False), _now_iso()),
+            (
+                approval_id,
+                thread_id,
+                action_type,
+                nim,
+                summary,
+                reason,
+                json.dumps(payload, ensure_ascii=False),
+                _now_iso(),
+            ),
         )
         conn.commit()
         return {
@@ -462,7 +566,9 @@ def create_pending_approval(
         conn.close()
 
 
-def list_pending_approvals(status: str | None = None, db_path: Path | None = None) -> list[dict]:
+def list_pending_approvals(
+    status: str | None = None, db_path: Path | None = None
+) -> list[dict]:
     conn = get_connection(db_path)
     try:
         sql = "SELECT * FROM pending_approvals"
@@ -482,14 +588,23 @@ def list_pending_approvals(status: str | None = None, db_path: Path | None = Non
         conn.close()
 
 
-def resolve_pending_approval(approval_id: str, approved: bool, note: str = "", db_path: Path | None = None) -> dict:
+def resolve_pending_approval(
+    approval_id: str,
+    approved: bool,
+    note: str = "",
+    db_path: Path | None = None,
+) -> dict:
     conn = get_connection(db_path)
     try:
-        row = conn.execute("SELECT * FROM pending_approvals WHERE approval_id = ?", (approval_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM pending_approvals WHERE approval_id = ?", (approval_id,)
+        ).fetchone()
         if not row:
             raise BusinessRuleError(f"Approval {approval_id} tidak ditemukan.")
         if row["status"] != "PENDING":
-            raise BusinessRuleError(f"Approval {approval_id} sudah diproses ({row['status']}).")
+            raise BusinessRuleError(
+                f"Approval {approval_id} sudah diproses ({row['status']})."
+            )
 
         payload = json.loads(row["payload_json"])
         execution_result = None
@@ -534,12 +649,19 @@ def resolve_pending_approval(approval_id: str, approved: bool, note: str = "", d
 def list_faults(db_path: Path | None = None) -> list[dict]:
     conn = get_connection(db_path)
     try:
-        return [dict(r) for r in conn.execute("SELECT * FROM system_faults ORDER BY service_name").fetchall()]
+        return [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM system_faults ORDER BY service_name"
+            ).fetchall()
+        ]
     finally:
         conn.close()
 
 
-def set_fault(service_name: str, enabled: bool, db_path: Path | None = None) -> dict:
+def set_fault(
+    service_name: str, enabled: bool, db_path: Path | None = None
+) -> dict:
     conn = get_connection(db_path)
     try:
         conn.execute(
@@ -547,7 +669,9 @@ def set_fault(service_name: str, enabled: bool, db_path: Path | None = None) -> 
             (1 if enabled else 0, service_name),
         )
         conn.commit()
-        row = conn.execute("SELECT * FROM system_faults WHERE service_name = ?", (service_name,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM system_faults WHERE service_name = ?", (service_name,)
+        ).fetchone()
         if not row:
             raise BusinessRuleError(f"Service fault '{service_name}' tidak dikenal.")
         return dict(row)
@@ -590,7 +714,9 @@ def save_thread_message(
         conn.close()
 
 
-def get_thread_messages(thread_id: str, limit: int = 16, db_path: Path | None = None) -> list[dict]:
+def get_thread_messages(
+    thread_id: str, limit: int = 16, db_path: Path | None = None
+) -> list[dict]:
     conn = get_connection(db_path)
     try:
         rows = conn.execute(
